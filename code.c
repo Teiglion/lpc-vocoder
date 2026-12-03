@@ -4,8 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define VOICING_THRESHOLD 0.5
-#define PULSE_FRACTION 0.04
+#define VOICING_THRESHOLD 0.35
+#define PULSE_FRACTION 0.08
+#define NOISE_FRACTION 0.8
 
 double rms(const double *samples, size_t count)
 {
@@ -93,6 +94,9 @@ int generate_excitation(const coeffs *c, size_t chunk_size, size_t length, doubl
     size_t offset = 0;
     size_t frame_index = 0;
     size_t phase = 0;
+    double prev_centered = 0.0;
+    double prev_gain = c->gain[0];
+    size_t prev_period = c->period[frame_index];
     while(offset < length)
     {
         size_t count = length - offset;
@@ -107,28 +111,42 @@ int generate_excitation(const coeffs *c, size_t chunk_size, size_t length, doubl
             double s = sin(pi * ((double)k + 0.5) / (double)width);
             energy += s * s;
         }
-        double amplitude = gain * sqrt((double)period / energy);
+        double norm = sqrt((double)period / energy);
+
         for(size_t i=0; i < count; i++)
         {
             size_t n = offset + i;
+            double p = period;
+
+            if(period !=0 && prev_period !=0)p = (double)prev_period + ((double)period - (double)prev_period) * ((double)(i + 1) / (double)count);
+
+            double g = prev_gain + (gain - prev_gain) * ((double)(i + 1) / (double)count);
             if(period == 0)
             {
                 phase = 0;
                 double uniform = (double)rand() / (double)RAND_MAX;
                 double centered = 2.0 * uniform - 1.0;
-                result[n] += sqrt(3.0) * centered * gain;
+                result[n] += sqrt(3.0) * centered * g;
             }
             else
             {
-                if(phase >= period) phase = 0;
+                if((double)phase >= p) phase = 0;
+                double uniform = (double)rand() / (double)RAND_MAX;
+                double centered = 2.0 * uniform - 1.0;
+                double filtered = (centered-prev_centered)/sqrt(2.0);
+                prev_centered = centered;
+                result[n] += sqrt(3.0) * filtered * g * sqrt(NOISE_FRACTION);
                 if(phase == 0)
                 {
-                    for(size_t k=0; k < width && n + k < length; k++) result[n + k] += amplitude * sin(pi * ((double)k + 0.5) / (double)width);
+                    for(size_t k=0; k < width && n + k < length; k++) result[n + k] += g * norm * sin(pi * ((double)k + 0.5) / (double)width) * sqrt(1-NOISE_FRACTION);
                 }
+
                 phase++;
             }
         }
         offset += count;
+        prev_gain = gain;
+        prev_period = period;
         frame_index++;
     }
     return 0;
@@ -471,6 +489,7 @@ int encode_stream(const double *samples, size_t length, uint32_t samplerate, con
     size_t frames = (length + chunk_size - 1) / chunk_size;
     size_t min_lag = (size_t)ceil((double)samplerate / 400.0);
     size_t max_lag = (size_t)floor((double)samplerate / 50.0);
+    if(max_lag > chunk_size / 2) max_lag = chunk_size / 2;
 
     unsigned short *lsp = calloc(frames * n, sizeof *lsp);
     unsigned char *gain = calloc(frames, sizeof *gain);
@@ -485,6 +504,7 @@ int encode_stream(const double *samples, size_t length, uint32_t samplerate, con
 
     if(!lsp || !gain || !period || !coeff || !residual || !u || !v || !roots_u || !roots_v) goto done;
 
+    size_t voiced = 0;
     for(size_t frame=0; frame < frames; frame++)
     {
         size_t offset = frame * chunk_size;
@@ -521,8 +541,8 @@ int encode_stream(const double *samples, size_t length, uint32_t samplerate, con
             if(quality >= VOICING_THRESHOLD && temp != 0) best = temp;
         }
         period[frame] = best ? (unsigned short)(best - min_lag + 1) : 0;
+        if(period[frame]) voiced++;
     }
-
     status = write_stream(path, samplerate, (uint32_t)length, frames, lsp, gain, period);
 
     done:

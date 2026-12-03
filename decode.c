@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <sndfile.h>
 
+#define SUBFRAMES 4
+
 int decoder(const coeffs *c, size_t chunk_size, size_t length, size_t n, double *result)
 {
     if(!c || !c->coeff || !result || chunk_size < 3 || length < 3)return 1;
@@ -28,20 +30,24 @@ int decoder(const coeffs *c, size_t chunk_size, size_t length, size_t n, double 
     {
         size_t count = length - offset;
         if (count > chunk_size)count = chunk_size;
-        if (!c->coeff[frame_index])
+        for(size_t s = 0; s < SUBFRAMES; s++)
         {
-            free(excitation);
-            return 1;
+            if (!c->coeff[frame_index * SUBFRAMES+s])
+            {
+                free(excitation);
+                return 1;
+            }
         } 
 
         for (size_t i = 0; i < count; i++)
         {
             size_t pos = offset + i;
             double value = excitation[pos];
-
+            size_t sub = i * SUBFRAMES / count;
+            const double *a = c->coeff[frame_index * SUBFRAMES + sub];
             for (size_t j = 0; j < n && j < pos; j++)
             {
-                value += c->coeff[frame_index][j] * result[pos - j - 1];
+                value += a[j] * result[pos - j - 1];
             }
 
             result[pos] = value;
@@ -68,7 +74,6 @@ static unsigned get_bits(bitio *b, unsigned nbits)
     return value;
 }
 
-
 static void poly_mul_quadratic(long double *p, size_t deg, long double c)
 {
     for(size_t j = deg + 2; ; j--)
@@ -80,7 +85,6 @@ static void poly_mul_quadratic(long double *p, size_t deg, long double c)
         if(j == 0) break;
     }
 }
-
 
 static int lpc_from_roots(const double *ru, const double *rv, size_t n, double *coeff)
 {
@@ -111,21 +115,17 @@ static int lpc_from_roots(const double *ru, const double *rv, size_t n, double *
     return 0;
 }
 
-
-static int lsp_to_coeff(const unsigned short *idx, double *coeff)
+static int angles_to_coeff(const double *mixed, double *coeff)
 {
-    const double pi = acos(-1.0);
-    const double levels = (double)((1u << LSP_BITS) - 1u);
     size_t half = CODEC_ORDER / 2;
     double ru[half], rv[half];
     for(size_t i=0; i < half; i++)
     {
-        ru[i] = (double)idx[2 * i] * pi / levels;
-        rv[i] = (double)idx[2 * i + 1] * pi / levels;
+        ru[i] = (double)mixed[2 * i];
+        rv[i] = (double)mixed[2 * i + 1];
     }
     return lpc_from_roots(ru, rv, CODEC_ORDER, coeff);
 }
-
 
 static double dequantize_gain(unsigned idx)
 {
@@ -133,7 +133,6 @@ static double dequantize_gain(unsigned idx)
     if(idx == 0) return 0.0;
     return exp2(GAIN_LOG2_MIN + (double)(idx - 1u) / (double)(levels - 1u) * (-GAIN_LOG2_MIN));
 }
-
 
 static void free_coeffs(coeffs *c, size_t frames)
 {
@@ -143,7 +142,6 @@ static void free_coeffs(coeffs *c, size_t frames)
     free(c->gain);
     free(c->period);
 }
-
 
 int decode_stream(const char *path, double **result, size_t *length_out, uint32_t *samplerate_out)
 {
@@ -186,22 +184,40 @@ int decode_stream(const char *path, double **result, size_t *length_out, uint32_
     fclose(fp);
 
     coeffs c = {0};
-    c.coeff = calloc(frames, sizeof *c.coeff);
+    c.coeff = calloc(frames * SUBFRAMES, sizeof *c.coeff);
     c.status = calloc(frames, sizeof *c.status);
     c.gain = calloc(frames, sizeof *c.gain);
     c.period = calloc(frames, sizeof *c.period);
     double *restored = malloc(length * sizeof *restored);
+    double *s_prev = calloc(n, sizeof *s_prev);
+    double *cur = malloc(n * sizeof *cur);
+    double *mixed = malloc(n * sizeof(double));
     int status = 1;
-    if(!c.coeff || !c.status || !c.gain || !c.period || !restored) goto done;
+    if(!c.coeff || !c.status || !c.gain || !c.period || !restored || !s_prev || !cur || !mixed) goto done;
 
     bitio r = {buf, 0};
+
+    const double pi = acos(-1.0);
+    const double levels = (double)((1u << LSP_BITS) - 1u);
+
     for(size_t f=0; f < frames; f++)
     {
         unsigned short idx[CODEC_ORDER];
-        c.coeff[f] = malloc(n * sizeof(double));
-        if(!c.coeff[f]) goto done;
         for(size_t j=0; j < n; j++) idx[j] = (unsigned short)get_bits(&r, LSP_BITS);
-        if(lsp_to_coeff(idx, c.coeff[f])) goto done;
+
+        for(size_t j=0; j < n; j++) cur[j] = (double)idx[j] * pi / levels;
+        if(!f)for(size_t j=0; j < n; j++)s_prev[j] = cur[j];
+        for(size_t k=0; k < SUBFRAMES; k++)
+        {
+            c.coeff[f*SUBFRAMES+k] = malloc(n * sizeof(double));
+            if(!c.coeff[f*SUBFRAMES+k]) goto done; 
+
+            for(size_t i=0; i < n; i++)mixed[i] = s_prev[i] + (cur[i] - s_prev[i]) * ((double)(k+1)/(double)SUBFRAMES);
+            
+            if(angles_to_coeff(mixed, c.coeff[f*SUBFRAMES+k])) goto done;
+        }
+
+        for(size_t i=0; i < n; i++)s_prev[i] = cur[i];
         c.gain[f] = dequantize_gain(get_bits(&r, GAIN_BITS));
         unsigned p = get_bits(&r, PERIOD_BITS);
         c.period[f] = p ? (size_t)p + min_lag - 1 : 0;
@@ -217,12 +233,14 @@ int decode_stream(const char *path, double **result, size_t *length_out, uint32_
     status = 0;
 
     done:
+        free(cur);
+        free(mixed);
+        free(s_prev);
         free(restored);
         free(buf);
-        free_coeffs(&c, frames);
+        free_coeffs(&c, frames * SUBFRAMES);
     return status;
 }
-
 
 int write_wav(const char *path, double *data, size_t length, uint32_t samplerate)
 {
@@ -246,4 +264,21 @@ int write_wav(const char *path, double *data, size_t length, uint32_t samplerate
     sf_count_t written = sf_write_double(o, data, (sf_count_t)length);
     sf_close(o);
     return written == (sf_count_t)length ? 0 : 1;
+}
+
+int write_ogg(const char *path, const double *s, size_t n, uint32_t rate)
+{
+    SF_INFO info = {0};
+    info.samplerate = (int)rate;
+    info.channels = 1;
+    info.format = SF_FORMAT_OGG | SF_FORMAT_OPUS;
+    SNDFILE *f = sf_open(path, SFM_WRITE, &info);
+    if(!f)
+    {
+        fprintf(stderr, "Cannot write file: %s\n", sf_strerror(NULL));
+        return 1;
+    }
+    sf_count_t w = sf_writef_double(f, s, (sf_count_t)n);
+    sf_close(f);
+    return w == (sf_count_t)n ? 0 : 1;
 }

@@ -3,8 +3,8 @@
 
 #include <stddef.h>
 
-#define CODEC_ORDER 50
-#define CODEC_FRAMES_PER_SEC 25
+#define CODEC_ORDER 28
+#define CODEC_FRAMES_PER_SEC 50
 #define LSP_BITS 10
 #define GAIN_BITS 6
 #define GAIN_LOG2_MIN (-16.0)

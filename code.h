@@ -10,6 +10,7 @@ typedef struct
     double **coeff;
     double *gain;
     size_t *period;
+    double *angles;
 }coeffs;
 
 int coder(const double *chunk, size_t count, size_t n,double *result);
