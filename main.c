@@ -1,29 +1,16 @@
 #include <stdio.h>
-#include <stdint.h>
 #include <sndfile.h>
 #include <stdlib.h>
 #include <math.h>
+#include "code.h"
+#include "decode.h"
 
 #define voicing_threshold 0.5
-typedef struct
-{
-    int *status;
-    double **coeff;
-    double *gain;
-    size_t *period;
-}coeffs;
-
-int coder(const double *chunk, size_t count, double *result);
-int decoder(const coeffs *c, size_t chunk_size, size_t length, double *result);
-double rms(const double *samples, size_t count);
-double correlation(const double *samples, size_t count, size_t lag);
-size_t find_period(const double *samples, size_t count, size_t min_lag, size_t max_lag, double *quality);
-int generate_excitation(const coeffs *c, size_t chunk_size, size_t length, double *result);
 
 int main()
 {
     SF_INFO info = {0};
-    SNDFILE *snd = sf_open("original_mono.wav", SFM_READ, &info);
+    SNDFILE *snd = sf_open("voice_original.wav", SFM_READ, &info);
     if(!snd)
     {
         fprintf(stderr, "Cannot open file: %s\n", sf_strerror(NULL));
@@ -43,8 +30,9 @@ int main()
             sf_count_t total = sf_readf_double(snd, arr, info.frames);
             if(total == info.frames)
             {
+                size_t n = 50; 
                 size_t chunk_size = (size_t)info.samplerate/25;
-                if (chunk_size < 3)
+                if (chunk_size <= n)
                 {
                     printf("wrong size\n");
                     sf_close(snd);
@@ -63,7 +51,7 @@ int main()
 
                 for(size_t i=0; i < samples_count; i++)
                 {
-                    c.coeff[i] = malloc (2 * sizeof(double));
+                    c.coeff[i] = malloc (n * sizeof(double));
                     if(!c.coeff[i])
                     {
                         for(size_t j=0;j<i;j++)free(c.coeff[j]);
@@ -140,32 +128,30 @@ int main()
                 size_t length = (size_t)total;
                 size_t frame_index = 0;
 
-                printf("samplerate=%d chunk_size=%zu\n",
-       info.samplerate, chunk_size);
-
                 while (offset < length)
                 {
                     size_t count = length - offset;
 
                     if (count > chunk_size)count = chunk_size;
 
-                    c.status[frame_index] = coder(arr + offset, count, c.coeff[frame_index]);
+                    c.status[frame_index] = coder(arr + offset, count, n, c.coeff[frame_index]);
 
                     if (c.status[frame_index])
                     {
-                        c.coeff[frame_index][0] = 0.0;
-                        c.coeff[frame_index][1] = 0.0;
+                        for(size_t i=0; i < n; i++) c.coeff[frame_index][i] = 0.0;
                     }
-
-                    double b1 = c.coeff[frame_index][0];
-                    double b2 = c.coeff[frame_index][1];
 
                     for (size_t i = 0; i < count; i++)
                     {
-                        size_t n = offset + i;
+                        size_t pos = offset + i;
+                        double prediction = 0.0;
 
-                        if (n < 2)residual[i] = arr[n];
-                        else residual[i] = arr[n] - b1 * arr[n - 1] - b2 * arr[n - 2];
+                        for (size_t j = 0; j < n && j < pos; j++)
+                        {
+                            prediction += c.coeff[frame_index][j] * arr[pos - j - 1];
+                        }
+
+                        residual[i] = arr[pos] - prediction;
                     }
 
                     c.gain[frame_index] = rms(residual, count);
@@ -177,21 +163,9 @@ int main()
                         if(quality >= voicing_threshold  && temp_period != 0)c.period[frame_index] = temp_period;
                     }
 
-                    double speech_quality = 0.0;
-size_t speech_period = 0;
-
-if (count / 2 >= max_lag)
-{
-    speech_period = find_period(
-        arr + offset,
-        count,
-        min_lag,
-        max_lag,
-        &speech_quality
-    );
-}
-printf("block=%zu G=%.6g quality=%.3f P=%zu\n",
+printf("block=%zu status=%d G=%.6g quality=%.3f P=%zu\n",
        frame_index,
+       c.status[frame_index],
        c.gain[frame_index],
        quality,
        c.period[frame_index]);
@@ -201,7 +175,7 @@ printf("block=%zu G=%.6g quality=%.3f P=%zu\n",
                     frame_index++;
                 }
                 
-                int decode_status = decoder(&c, chunk_size, length, restored);
+                int decode_status = decoder(&c, chunk_size, length, n, restored);
                 if (decode_status != 0)
                 {
                     fprintf(stderr, "decode error\n");
@@ -218,22 +192,56 @@ printf("block=%zu G=%.6g quality=%.3f P=%zu\n",
                 }
 
                 double peak = 0.0;
+                int invalid_output = 0;
 
                 for (size_t i = 0; i < length; i++)
                 {
                     if (!isfinite(restored[i]))
                     {
-                        fprintf(stderr, "Non-finite output at sample %zu\n", i);
+                        fprintf(stderr,
+                                "Non-finite output at sample %zu\n", i);
+
+                        invalid_output = 1;
                         break;
                     }
 
                     double magnitude = fabs(restored[i]);
+
                     if (magnitude > peak)
                         peak = magnitude;
                 }
 
-                printf("output peak = %.9g\n", peak);
+                printf("output peak before scaling = %.9g\n", peak);
 
+                if (invalid_output)
+                {
+                    free(restored);
+                    free(residual);
+
+                    for (size_t i = 0; i < samples_count; i++)
+                        free(c.coeff[i]);
+
+                    free(c.coeff);
+                    free(c.status);
+                    free(c.gain);
+                    free(c.period);
+                    free(arr);
+
+                    sf_close(snd);
+                    return 1;
+                }
+
+                if (peak > 1.0)
+                {
+                    double scale = 0.99 / peak;
+
+                    for (size_t i = 0; i < length; i++)
+                        restored[i] *= scale;
+
+                    printf("output scale = %.9g\n", scale);
+                    printf("output peak after scaling = %.9g\n",
+                        peak * scale);
+                }
                 SF_INFO out = {0};
                 out.samplerate = info.samplerate;
                 out.channels = 1;
@@ -283,157 +291,7 @@ printf("block=%zu G=%.6g quality=%.3f P=%zu\n",
     return 0;
 }
 
-int coder(const double *chunk, size_t count, double *result)
-{
-    if(!chunk || count < 3 || !result)return 1;
-    double b1,b2,a = 0, b = 0, c = 0,d = 0, e = 0;
-    for(size_t i=2;i < count;i++)
-    {
-        a += *(chunk+i-1) * *(chunk+i-1);
-        b += *(chunk+i-1) * *(chunk+i-2);
-        c += *(chunk+i-2) * *(chunk+i-2);
-        d += *(chunk+i) * *(chunk+i-1);
-        e += *(chunk+i) * *(chunk+i-2);
-    }
-    double den = a*c - b*b;
-    if(!den || !a) return 1;
-    b2 = (a*e - b*d)/den;
-    b1 = (d - b*b2)/a;
-    result[0] = b1;
-    result[1] = b2;
-    return 0;
-}
 
-int decoder(const coeffs *c, size_t chunk_size, size_t length, double *result)
-{
-    if(!c || !c->coeff || !result || chunk_size < 3 || length < 3)return 1;
 
-    if (length > SIZE_MAX / sizeof(double)) return 1;
-    double *excitation = malloc(length * sizeof *excitation);
-    if (!excitation)return 1;
 
-    int gen_result = generate_excitation(c, chunk_size, length, excitation);
-    if(gen_result) 
-    {
-        free(excitation);
-        return 1;
-    }
-    
-    size_t offset=0;
-    size_t frame_index = 0;
-    while (offset < length)
-    {
-        size_t count = length - offset;
-        if (count > chunk_size)count = chunk_size;
-        if (!c->coeff[frame_index])
-        {
-            free(excitation);
-            return 1;
-        } 
-        double b1 = c->coeff[frame_index][0];
-        double b2 = c->coeff[frame_index][1];
-        
-        for (size_t i = 0; i < count; i++)
-        {
-            size_t n = offset + i;
-            double value = excitation[n];
-            if (n >= 1)value += b1 * result[n - 1];
-            if (n >= 2)value += b2 * result[n - 2];
-            result[n] = value;
-        }
-            
-        offset += count;
-        frame_index++;
-    }
 
-    free(excitation);
-    return 0;
-}
-
-double rms(const double *samples, size_t count)
-{
-    if (!samples || count == 0) return 0.0;
-    double energy = 0.0;
-    for(size_t i=0; i < count; i++) energy += samples[i] * samples[i];
-    return sqrt(energy/(double)count);
-}
-
-double correlation(const double *samples, size_t count, size_t lag)
-{
-    if(!samples || lag >= count) return 0.0;
-
-    double cross = 0, energy1 = 0, energy2 = 0;
-    for(size_t i=lag; i < count; i++)
-    {
-        cross += samples[i-lag] * samples[i];
-        energy1 += samples[i] * samples[i];
-        energy2 += samples[i-lag] * samples[i-lag];
-    }
-    if(energy1 == 0 || energy2 == 0) return 0.0;
-
-    return cross/sqrt(energy1*energy2);
-}
-
-size_t find_period(const double *samples, size_t count, size_t min_lag, size_t max_lag, double *quality)
-{
-    if (!quality) return 0;
-    *quality = 0.0;
-    if(!samples || count == 0 || min_lag > max_lag) return 0;
-
-    if (min_lag == 0) min_lag = 1;
-    if(max_lag > count - 1)max_lag = count - 1;
-
-    size_t lag = 0;
-    for(size_t i = min_lag; i <= max_lag; i++)
-    {
-        double temp = correlation(samples, count, i);
-        if(temp > *quality)
-        {
-            *quality = temp; 
-            lag = i;
-        } 
-    }
-    return lag;
-}
-
-int generate_excitation(const coeffs *c, size_t chunk_size, size_t length, double *result)
-{
-    if(!c || !c->gain || !c->period || !result || chunk_size < 3 || length < 3) return 1;
-
-    size_t offset=0;
-    size_t frame_index = 0;
-    size_t phase = 0;
-    while (offset < length)
-    {
-        size_t count = length - offset;
-        if (count > chunk_size)count = chunk_size;
-        double gain = c->gain[frame_index];
-        size_t period = c->period[frame_index];
-
-        for (size_t i = 0; i < count; i++)
-        {
-            size_t n = offset + i;
-
-            if(period == 0)
-            {
-                phase = 0;
-                double uniform = (double)rand() / (double)RAND_MAX;
-                double centered = 2.0 * uniform - 1.0;
-                result[n] = sqrt(3.0) * centered * gain;
-            }
-            else
-            {
-                if (phase >= period)phase = 0;
-
-                if(phase == 0) result[n] = gain * sqrt((double)period);
-                else result[n] = 0.0;
-
-                phase++;
-            }
-        }
-        offset += count;
-        frame_index++;
-    }
-
-    return 0;
-}
